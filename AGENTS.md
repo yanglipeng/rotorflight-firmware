@@ -164,15 +164,19 @@ first two rules below were violated. Read this before touching a DFU device.
    Convert the hex to binary first.
 2. **Never trust `EXIT=0` or "File downloaded successfully".** After the failed attempt above, three
    separate `-D` writes each returned success while nothing was written; `0x08000000` read back as 32 bytes
-   of `0xFF`. Every write must be followed by a read-back:
-   `dfu-util -a 0 -d 0483:df11 -s 0x08000000:16 -U probe.bin`
-   The first four bytes must be `00 00 01 20` (SP = 0x20010000) on this board. `FF FF FF FF` means empty.
+   of `0xFF`. Every write must be followed by a read-back of the **whole 512 KB**, compared byte for byte
+   with the image that was written. `downloads/flash.ps1` does this unconditionally (step 5/7) and the
+   check has **no off switch** — a build that does not read back identical is never started. A quick
+   spot check while debugging: `dfu-util -a 0 -d 0483:df11 -s 0x08000000:16 -U probe.bin`; the first four
+   bytes must be `00 00 01 20` (SP = 0x20010000) on this board, `FF FF FF FF` means empty.
 3. **Flash one complete 512 KB image, not several segments.** Segmented writes are what failed silently.
    Compose it as: vector table + defaults at `0x08000000`, the existing config region at `0x08004000`
    copied through untouched, firmware from `0x08008000`, everything else padded with `0xFF`.
    Write with `-v`.
-4. **Do not pass `:leave` on the first write.** Write, verify by read-back, then restart. The STM32 ROM
-   bootloader rejects `-e` with `can't detach`, so replugging USB is the normal way to restart after a flash.
+4. **Do not pass `:leave` on the first write.** Write, then read the whole chip back and compare, and only
+   then restart. To restart, write the same verified image once more with `:leave` — the STM32 ROM
+   bootloader rejects `-e` with `can't detach`, so replugging USB is the other way out. `flash.ps1` steps
+   4→5→6 are exactly this sequence.
 5. **Always take a full 512 KB backup before flashing:**
    `dfu-util -a 0 -d 0483:df11 -s 0x08000000:0x80000 -U AK700/firmware/AK700_flash_full_512k_<date>.bin`
    On 2026-11-19 this backup is what recovered the aircraft.
