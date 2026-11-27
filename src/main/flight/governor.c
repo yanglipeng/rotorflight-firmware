@@ -1811,25 +1811,51 @@ void set_ADJUSTMENT_GOV_YAW_FF(int value)
 // unload transient; the hard tier does not rely on the machine being slow - a
 // light rotor with a strong motor can pass any given speed very quickly, so far
 // enough over it gets cut promptly whatever the aircraft's dynamics are.
+//
+// The tiers keep separate timers. They used to share one, with the delay chosen
+// per frame, which meant a single sample above 1.5x shortened the threshold that
+// a 1.2x run had already been accumulating against. On 2026-11-22 that cut the
+// throttle during a rescue at 199.59 s after 310 ms, although neither tier had
+// been continuously violated for its own delay - the 1.5x excursions that flight
+// lasted 147 ms at most, and the whole 1.2x run 307 ms.
 #define GOV_OVERSPEED_TRIP_RATIO        1.20f
 #define GOV_OVERSPEED_TRIP_DELAY        1000
 #define GOV_OVERSPEED_HARD_RATIO        1.50f
 #define GOV_OVERSPEED_HARD_DELAY        250
 
+// Rotor acceleration ceiling, used only to tell the rotor from the pickup.
+//
+// Measured worst case in flight is ~600 rpm/s (2026-11-23); even a rotor
+// free-wheeling down after a power cut stays under 2000. The RPM pickup, on the
+// other hand, produces steps of 13000-51000 rpm/s under load (14 events across
+// the 12 flights of 2026-11-22). 8000 sits an order of magnitude above anything
+// physical and well below the artifact.
+//
+// The rate is measured against a slow reference rather than sample to sample,
+// because a single-sample difference at 3.2 kHz is dominated by filter noise and
+// would need a threshold so wide it stopped discriminating. 50 ms averages that
+// noise out and is still short enough that a genuine run-away cannot hide.
+#define GOV_OVERSPEED_MAX_ACCEL         8000.0f
+#define GOV_OVERSPEED_SLOW_TAU          0.050f
+
 // Backstop for the judgement reference below, so that a reading stuck high
 // cannot park the reference above the request indefinitely.
 #define GOV_OVERSPEED_REF_MAX_DELAY     2500
 
-static uint32_t govOverspeedTime;
+static uint32_t govOverspeedSoftTime;
+static uint32_t govOverspeedHardTime;
 static float    govOverspeedRef;
 static uint32_t govOverspeedRefTime;
+static float    govOverspeedSlow;
 
 static void govOverspeedCheck(void)
 {
     if (!ARMING_FLAG(ARMED) || gov.requestedHeadSpeed <= 0) {
-        govOverspeedTime = 0;
+        govOverspeedSoftTime = 0;
+        govOverspeedHardTime = 0;
         govOverspeedRef = 0;
         govOverspeedRefTime = 0;
+        govOverspeedSlow = 0;
         return;
     }
 
@@ -1856,7 +1882,8 @@ static void govOverspeedCheck(void)
     if (govOverspeedRef <= 0.0f || requested > govOverspeedRef * 1.01f) {
         govOverspeedRef = requested;
         govOverspeedRefTime = millis() ? millis() : 1;
-        govOverspeedTime = 0;
+        govOverspeedSoftTime = 0;
+        govOverspeedHardTime = 0;
     }
     else if (headSpeed <= requested * GOV_OVERSPEED_TRIP_RATIO ||
              (govOverspeedRefTime && cmp32(millis(), govOverspeedRefTime) > GOV_OVERSPEED_REF_MAX_DELAY)) {
@@ -1867,20 +1894,48 @@ static void govOverspeedCheck(void)
     const float target = fmaxf(govOverspeedRef, requested);
 
     if (headSpeed <= target * GOV_OVERSPEED_TRIP_RATIO) {
-        govOverspeedTime = 0;
+        govOverspeedSoftTime = 0;
+        govOverspeedHardTime = 0;
         return;
     }
 
-    if (!govOverspeedTime) {
-        govOverspeedTime = millis() ? millis() : 1;
-        return;
+    // How fast the reading is moving, against a slow reference.
+    if (govOverspeedSlow <= 0.0f)
+        govOverspeedSlow = headSpeed;
+    govOverspeedSlow += (headSpeed - govOverspeedSlow) * (pidGetDT() / GOV_OVERSPEED_SLOW_TAU);
+    const float rate = (headSpeed - govOverspeedSlow) / GOV_OVERSPEED_SLOW_TAU;
+
+    const uint32_t now = millis() ? millis() : 1;
+
+    if (headSpeed > target * GOV_OVERSPEED_HARD_RATIO) {
+        // A reading climbing faster than the rotor physically can is the
+        // pickup, not the rotor. Restart this tier instead of trusting it - a
+        // genuine overspeed arrives at a few hundred rpm/s and never reaches
+        // the ceiling, so it keeps its timer running untouched.
+        if (rate > GOV_OVERSPEED_MAX_ACCEL) {
+            govOverspeedHardTime = 0;
+            return;
+        }
+
+        if (!govOverspeedHardTime) {
+            govOverspeedHardTime = now;
+            return;
+        }
+
+        if (cmp32(now, govOverspeedHardTime) <= GOV_OVERSPEED_HARD_DELAY)
+            return;
     }
+    else {
+        // Back under the hard limit, so that tier is no longer running.
+        govOverspeedHardTime = 0;
 
-    const int32_t delay = headSpeed > target * GOV_OVERSPEED_HARD_RATIO
-        ? GOV_OVERSPEED_HARD_DELAY : GOV_OVERSPEED_TRIP_DELAY;
+        if (!govOverspeedSoftTime) {
+            govOverspeedSoftTime = now;
+            return;
+        }
 
-    if (cmp32(millis(), govOverspeedTime) <= delay) {
-        return;
+        if (cmp32(now, govOverspeedSoftTime) <= GOV_OVERSPEED_TRIP_DELAY)
+            return;
     }
 
     // Cut the power, and keep the loop from winding straight back up while the

@@ -28,6 +28,7 @@
 #include "build/debug.h"
 
 #include "common/utils.h"
+#include "common/maths.h"
 
 #include "drivers/io.h"
 #include "drivers/nvic.h"
@@ -65,6 +66,130 @@
 #define FREQ_PERIOD_MIN(p)    ((uint32_t)(p)*2/3)
 #define FREQ_PERIOD_MAX(p)    ((uint32_t)(p)*3/2)
 
+/*
+ * Per-sample plausibility gate.
+ *
+ * The period measured between two edges is an instantaneous measurement with no
+ * averaging at high frequency (the coefficient table collapses to 1 once the
+ * tick count grows), so a bad capture lands in the output unfiltered. On this
+ * airframe that shows up as a burst of 4 edges reading ~17% high, which the
+ * downstream motor filter smears into a 10 ms headspeed bump of up to 15%. The
+ * governor cannot tell such a bump from a real droop and answers it with
+ * throttle, so the glitch ends up modulating the rotor, and it corrupts every
+ * consumer of the reading - telemetry, the overspeed protection, the log.
+ *
+ * A real rotor cannot change speed by more than a fraction of a percent between
+ * two edges. The measured worst case in flight is ~600 rpm/s, which at 1800 rpm
+ * is 0.04% per edge (0.68 ms at 1465 Hz); even a motor free-wheeling down after
+ * a power cut stays under 0.2%. So a few percent is orders of magnitude above
+ * anything physical and unambiguously a capture error.
+ *
+ * The allowance cannot be a fixed percentage, though, because the relative
+ * change per sample is not constant: dT/T = a*T/speed, and with T ~ 1/f that
+ * scales as 1/f^2. At the operating point it is far below 1%, but during
+ * spin-up from low rpm each sample can legitimately swing tens of percent. So
+ * the limit is derived from the current frequency: a 3% floor across the whole
+ * operating range, and a 1/f^2 term that widens it during spin-up, capped at 50%
+ * so the allowance can never swallow a doubling.
+ *
+ * The floor is what rejects a doubled reading: doubling halves the period, i.e.
+ * a 50% step, which the 3% floor is more than an order of magnitude below. The
+ * 50% cap only matters below ~230 Hz, where the 1/f^2 term would otherwise
+ * diverge; by then the rotor is still spinning up open loop, so no control
+ * decision depends on it.
+ *
+ * Rejecting a sample costs nothing: the estimate simply holds and the timer
+ * baseline is still advanced, so the next period is measured correctly. The
+ * burst cannot be rejected forever, though, or a real shutdown would leave the
+ * governor reading a stale speed, so an implausible run is held for at most
+ * FREQ_SLEW_HOLD_S and then adopted.
+ *
+ * That hold is the parameter that decides how long a burst can be suppressed,
+ * and it was measured rather than guessed: fitting the 2026-11-23 glitch through
+ * the exact downstream filter gives 4 edges (2.7 ms) at +17%, so the hold is
+ * set an order of magnitude above that. It stays far below the governor's 100 ms
+ * fault delay, so it can never mask a genuine signal loss.
+ */
+#define FREQ_SLEW_RATIO       0.03f     // floor: 3% once the rotor is up to speed
+#define FREQ_SLEW_MAX_RATIO   0.50f     // cap, only reached below ~230 Hz
+#define FREQ_SLEW_COEF        27000.0f  // 1/f^2 term: 30% at 300 Hz, 3% at 950 Hz
+#define FREQ_SLEW_TICKS_MIN   2         // allow for timer quantisation
+#define FREQ_SLEW_HOLD_S      0.020f    // longest run of outliers still rejected
+#define FREQ_SLEW_HOLD_MIN    4         // ... in samples, at low frequency
+#define FREQ_SLEW_HOLD_MAX    400
+
+/*
+ * Graded hold for big steps.
+ *
+ * The short hold above is calibrated for the pickup's own quantisation dither
+ * (a few percent, many samples long) and for short ringing bursts. It is not
+ * enough for a large step that persists: the pickup can report a step of tens of
+ * percent for a few tens of milliseconds, which no rotor can physically do, and
+ * the 20 ms hold would adopt it - one such adoption is a several-percent error on
+ * the reported speed, which the governor turns into a torque pulse.
+ *
+ * So a step larger than the dither is only adopted once it has persisted long
+ * enough for the rotor to be able to make it: a rotor cannot change speed faster
+ * than a few percent per second. Both numbers here are ratios, not airframe
+ * constants:
+ *   - the step that still counts as "the dither" is a multiple of the dither
+ *     width the level tracker has actually measured, with a floor;
+ *   - the plausible time is the step divided by the maximum relative
+ *     acceleration any rotor can have, with an upper bound so a genuine large
+ *     change is never held back longer than that.
+ * A real speed change is continuous (well under a percent per edge), so it never
+ * produces such a step and is not delayed by this at all.
+ */
+#define FREQ_SLEW_BIG_STEP    0.13f     // a step this big in one edge is never real
+#define FREQ_SLEW_BIG_MARGIN  1.60f     // ... or this many times the measured dither
+#define FREQ_SLEW_MAX_ACCEL   1.00f     // fraction per second no rotor exceeds
+#define FREQ_SLEW_BIG_HOLD_S  0.150f    // upper bound on the big-step hold
+#define FREQ_SLEW_BIG_STRIKES_MAX 1200
+
+
+/*
+ * Two-level (flip) tracker.
+ *
+ * A pickup can report edge intervals that alternate between two fixed levels a
+ * few percent apart, each level holding for tens to hundreds of milliseconds.
+ * The interval that belongs to the rotor is the dwell-weighted mean of the two
+ * levels, but neither a linear filter nor the gate above can recover it: the
+ * flip rate sits inside the governor's bandwidth, the flip amplitude is orders
+ * of magnitude above any physical acceleration, and the gate only delays each
+ * flip by its hold time before adopting it as real.
+ *
+ * So track the two levels explicitly. Each sample is classified against the
+ * current level; a sample that lands on the other known level is a flip, and
+ * while flips keep arriving the reported value is the dwell-weighted mean of the
+ * two levels - the true interval, without the ripple. When no flip has been seen
+ * for a while (the pickup settled, or the speed really changed) the tracker
+ * falls back to the plain sample, so pickups without this artefact keep exactly
+ * the old behaviour and latency.
+ *
+ * Everything here is a ratio or a sample count, so nothing is specific to one
+ * airframe or pickup:
+ *   - the level separation limit follows the current frequency (1/f^2), the
+ *     same shape as the physical limit on how fast a rotor can change speed, so
+ *     a genuine change stays inside it and a quantisation step never does;
+ *   - the flip memory is a multiple of the dwell that was just measured, so it
+ *     adapts to whatever the pickup is doing;
+ *   - a new level only needs a few samples to be accepted, because a level step
+ *     is instantaneous while a real speed change is spread over many edges.
+ */
+#define FREQ_LEVEL_COEF       15000.0f  // 1/f^2 term: 1.2% at 1100 Hz, 15% at 320 Hz
+#define FREQ_LEVEL_MIN        0.012f    // level separation floor, at speed
+#define FREQ_LEVEL_MAX        0.15f     // cap, only below ~320 Hz
+#define FREQ_LEVEL_ALPHA      0.12f     // level estimate time constant, samples
+#define FREQ_LEVEL_DUTY_ALPHA 0.35f     // dwell estimate time constant, flips
+#define FREQ_LEVEL_CAND_ALPHA 0.30f     // candidate level estimate, samples
+#define FREQ_LEVEL_CAND_GAIN  3         // evidence per sample that is off both levels
+#define FREQ_LEVEL_CAND_DECAY 1         // evidence lost per sample that is on a level
+#define FREQ_LEVEL_CAND_EV_MIN 14       // evidence before a new level is accepted
+#define FREQ_LEVEL_ALIVE_MIN  10        // flip memory, samples
+#define FREQ_LEVEL_ALIVE_MUL  8         // ... or this many measured dwells
+#define FREQ_LEVEL_ALIVE_MAX  2000
+#define FREQ_LEVEL_MIN_DWELL  16        // only flips slower than the plain filter matter
+
 
 #define UPDATE_FREQ_FILTER(_input,_freq) \
     ((_input)->freq += ((_freq) - ((_input)->freq)) / ((_input)->freqcoef))
@@ -90,6 +215,23 @@ typedef struct {
     uint32_t period;
     uint32_t capture;
     uint32_t prescaler;
+
+    // Plausibility gate state
+    uint32_t periodRef;
+    uint16_t slewStrikes;
+    uint16_t slewHoldStrikes;
+    int8_t   slewDir;
+
+    // Two-level (flip) tracker
+    float    level[2];          // the two edge-interval levels, Hz
+    float    levelDwell[2];     // how long each level is held, in samples
+    float    levelCand;         // candidate level, Hz
+    uint8_t  levelValid;        // bitmask of levels with a usable estimate
+    uint8_t  levelCur;          // level the signal is on right now
+    uint16_t levelRun;          // samples held on the current level
+    uint16_t levelCandEv;       // evidence for the candidate level
+    uint16_t levelAge;          // samples since the last flip
+    uint16_t levelAlive;        // how long a flip pattern stays credible
 
     uint32_t timeout;
     uint32_t overflows;
@@ -157,6 +299,23 @@ static void freqResetCapture(freqInputPort_t *input, uint8_t port)
     input->capture = 0;
     input->overflows = 0;
 
+    input->periodRef = 0;
+    input->slewStrikes = 0;
+    input->slewHoldStrikes = FREQ_SLEW_HOLD_MIN;
+    input->slewDir = 0;
+
+    input->level[0] = 0.0f;
+    input->level[1] = 0.0f;
+    input->levelDwell[0] = 0.0f;
+    input->levelDwell[1] = 0.0f;
+    input->levelCand = 0.0f;
+    input->levelValid = 0;
+    input->levelCur = 0;
+    input->levelRun = 0;
+    input->levelCandEv = 0;
+    input->levelAge = FREQ_LEVEL_ALIVE_MAX;
+    input->levelAlive = FREQ_LEVEL_ALIVE_MIN;
+
     input->percoef = 1;
     input->freqcoef = 1;
 
@@ -166,8 +325,221 @@ static void freqResetCapture(freqInputPort_t *input, uint8_t port)
     }
 }
 
-static FAST_CODE void freqOverflowCallback16(timerOvrHandlerRec_t *cbRec, captureCompare_t capture)
+/**
+ * Convert the current period into the number of consecutive outliers that is
+ * still worth rejecting (FREQ_SLEW_HOLD_S worth of samples).
+ *
+ * Cheap enough to run once per accepted edge. Using the reference rather than
+ * the suspect sample keeps the hold from collapsing when the glitch itself is a
+ * large downward jump.
+ */
+static void freqUpdateSlewHold(freqInputPort_t *input)
 {
+    const float refFreq = input->clock / (input->prescaler * input->periodRef);
+    input->slewHoldStrikes = (uint16_t)constrainf(refFreq * FREQ_SLEW_HOLD_S,
+                                                  FREQ_SLEW_HOLD_MIN, FREQ_SLEW_HOLD_MAX);
+}
+
+static void freqAcceptRef(freqInputPort_t *input, uint32_t period)
+{
+    input->periodRef = period;
+    input->slewStrikes = 0;
+    input->slewDir = 0;
+    freqUpdateSlewHold(input);
+}
+
+/**
+ * Decide whether a freshly measured period is physically possible.
+ *
+ * Returns true if the sample may be used. A rejected sample means the frequency
+ * estimate holds its previous value until the next edge; the caller still
+ * advances the capture baseline, so the hold cannot shift the timing of the
+ * following measurement.
+ *
+ * There is no absolute threshold here: the limit follows the current frequency,
+ * so it needs no per-model configuration. The strike counter exists only so that
+ * a genuinely sustained change (spin-up, throttle cut, autorotation) is never
+ * rejected forever - a real step persists, a burst does not.
+ */
+static bool freqAcceptPeriod(freqInputPort_t *input, uint32_t period, float freq)
+{
+    if (input->periodRef == 0) {
+        freqAcceptRef(input, period);
+        return true;
+    }
+
+    const uint32_t ref = input->periodRef;
+    const uint32_t diff = (period > ref) ? (period - ref) : (ref - period);
+
+    float ratio = FREQ_SLEW_COEF / (freq * freq);
+    ratio = constrainf(ratio, FREQ_SLEW_RATIO, FREQ_SLEW_MAX_RATIO);
+
+    const uint32_t allowed = (uint32_t)(ref * ratio) + FREQ_SLEW_TICKS_MIN;
+
+    if (diff <= allowed) {
+        freqAcceptRef(input, period);
+        return true;
+    }
+
+    const int8_t dir = (period > ref) ? 1 : -1;
+
+    // Count consecutive outliers regardless of direction.
+    //
+    // This used to reset the counter whenever the outlier flipped sign, on the
+    // theory that only a one-way run could be a real speed change. That is true
+    // of the rotor but not of the pickup: a signal that rings on every edge
+    // alternates direction, so the counter was pinned at 1 and the hold below
+    // never expired. The estimate then froze at its last good value - or at zero
+    // if the ringing started before the first clean edge - and the governor was
+    // left blind with no way out. Counting both directions caps the suppression
+    // at the same 20 ms for a ring as for a burst, which is what the hold was
+    // meant to express in the first place.
+    input->slewDir = dir;
+
+    // How long to keep rejecting. The short hold covers dither flips and ringing
+    // bursts; a step larger than the dither is judged by whether the rotor could
+    // physically have made it in the time the run has lasted so far, so a burst
+    // of tens of milliseconds cannot pass for a tens-of-percent speed change.
+    uint32_t strikesNeeded = input->slewHoldStrikes;
+
+    const float relStep = (float)diff / (float)ref;
+    const float dither = (input->levelValid == 0x03) ?
+                         fabsf(input->level[1] - input->level[0]) / input->level[0] :
+                         FREQ_SLEW_BIG_STEP;
+
+    if (relStep > fmaxf(FREQ_SLEW_BIG_STEP, FREQ_SLEW_BIG_MARGIN * dither)) {
+        const float refFreq = input->clock / (input->prescaler * ref);
+        const float needS = fminf(relStep / FREQ_SLEW_MAX_ACCEL, FREQ_SLEW_BIG_HOLD_S);
+        const uint32_t bigStrikes = (uint32_t)(refFreq * needS) + 1;
+        if (bigStrikes > strikesNeeded) {
+            strikesNeeded = (bigStrikes > FREQ_SLEW_BIG_STRIKES_MAX) ? FREQ_SLEW_BIG_STRIKES_MAX : bigStrikes;
+        }
+    }
+
+    // Out of range for longer than that means the speed really changed; resync
+    // rather than hold a stale value.
+    if (++input->slewStrikes >= strikesNeeded) {
+        freqAcceptRef(input, period);
+        return true;
+    }
+
+    return false;
+}
+
+/**
+ * Classify one accepted edge against the two-level model and return the
+ * frequency to report.
+ *
+ * Returns the plain sample while the signal is a single level, so a pickup
+ * without the artefact keeps exactly the old behaviour and latency. While flips
+ * keep arriving it returns the dwell-weighted mean of the two levels, which is
+ * the interval that belongs to the rotor.
+ */
+static FAST_CODE float freqFilterLevel(freqInputPort_t *input, float freq)
+{
+    float step = FREQ_LEVEL_COEF / (freq * freq);
+    step = constrainf(step, FREQ_LEVEL_MIN, FREQ_LEVEL_MAX);
+
+    if (!input->levelValid) {
+        input->level[0] = freq;
+        input->levelDwell[0] = 0.0f;
+        input->levelDwell[1] = 0.0f;
+        input->levelCand = freq;
+        input->levelValid = 0x01;
+        input->levelCur = 0;
+        input->levelRun = 0;
+        input->levelCandEv = 0;
+        input->levelAge = FREQ_LEVEL_ALIVE_MAX;
+        input->levelAlive = FREQ_LEVEL_ALIVE_MIN;
+        return freq;
+    }
+
+    const uint8_t other = 1 - input->levelCur;
+
+    if (fabsf(freq - input->level[input->levelCur]) <= input->level[input->levelCur] * step) {
+        // Still on the current level: follow it.
+        input->level[input->levelCur] += (freq - input->level[input->levelCur]) * FREQ_LEVEL_ALPHA;
+        if (input->levelRun < UINT16_MAX)
+            input->levelRun++;
+        if (input->levelAge < UINT16_MAX)
+            input->levelAge++;
+        // A sample on a known level is evidence against a new one.
+        if (input->levelCandEv > FREQ_LEVEL_CAND_DECAY)
+            input->levelCandEv -= FREQ_LEVEL_CAND_DECAY;
+        else
+            input->levelCandEv = 0;
+    }
+    else if ((input->levelValid & (1 << other)) && input->levelAge <= input->levelAlive &&
+             fabsf(freq - input->level[other]) <= input->level[other] * step) {
+        // The signal is on the other level: a flip. Remember how long the level
+        // that was just left had been held - that measured dwell is also what
+        // says how long the flip pattern stays credible.
+        input->level[other] += (freq - input->level[other]) * FREQ_LEVEL_ALPHA;
+        input->levelDwell[input->levelCur] +=
+            ((float)input->levelRun - input->levelDwell[input->levelCur]) * FREQ_LEVEL_DUTY_ALPHA;
+        input->levelCur = other;
+        input->levelRun = 0;
+        input->levelCandEv = 0;
+        input->levelAge = 0;
+        input->levelAlive = (uint16_t)constrainf((float)FREQ_LEVEL_ALIVE_MUL * input->levelDwell[input->levelCur],
+                                                 FREQ_LEVEL_ALIVE_MIN, FREQ_LEVEL_ALIVE_MAX);
+    }
+    else {
+        // Off both levels: a step that is neither the current level nor a known
+        // flip. Collect evidence for a candidate level. A real speed change is
+        // spread over many edges and never lands here, and a pickup artefact
+        // that alternates on every edge feeds this every other sample, so the
+        // evidence is accumulated with a gain and decays on samples that are on
+        // a level - an isolated glitch cannot build a level, an alternating one
+        // can.
+        if (!input->levelCandEv || fabsf(freq - input->levelCand) > input->levelCand * step) {
+            input->levelCand = freq;
+            input->levelCandEv = 1;
+        }
+        else {
+            input->levelCand += (freq - input->levelCand) * FREQ_LEVEL_CAND_ALPHA;
+            input->levelCandEv += FREQ_LEVEL_CAND_GAIN;
+        }
+
+        if (input->levelCandEv >= FREQ_LEVEL_CAND_EV_MIN) {
+            if (input->levelValid == 0x03) {
+                // Both levels were known, so the pattern broke: keep the new level.
+                input->level[input->levelCur] = input->levelCand;
+                input->levelValid = (uint8_t)(1 << input->levelCur);
+            }
+            else {
+                // Only one level so far: this is the second level.
+                input->level[other] = input->levelCand;
+                input->levelValid |= (uint8_t)(1 << other);
+                input->levelDwell[input->levelCur] +=
+                    ((float)input->levelRun - input->levelDwell[input->levelCur]) * FREQ_LEVEL_DUTY_ALPHA;
+                input->levelCur = other;
+                input->levelRun = 0;
+                input->levelAge = 0;
+            }
+            input->levelCandEv = 0;
+            input->levelAlive = (uint16_t)constrainf((float)FREQ_LEVEL_ALIVE_MUL * fmaxf(input->levelDwell[0], input->levelDwell[1]),
+                                                     FREQ_LEVEL_ALIVE_MIN, FREQ_LEVEL_ALIVE_MAX);
+        }
+    }
+
+    // Report the dwell-weighted mean while the flips are still coming in,
+    // otherwise the plain sample so the plain filter behaves as before. The mean
+    // is only trusted when the levels are held for longer than the plain filter
+    // can average over - a dither that alternates on every edge is already
+    // averaged by that filter, and taking one level of it would bias the result.
+    if (input->levelValid == 0x03 && input->levelAge <= input->levelAlive &&
+        fmaxf(input->levelDwell[0], input->levelDwell[1]) >= FREQ_LEVEL_MIN_DWELL) {
+        const float dwell = input->levelDwell[0] + input->levelDwell[1];
+        if (dwell > 0.0f) {
+            return (input->levelDwell[0] * input->level[0] +
+                    input->levelDwell[1] * input->level[1]) / dwell;
+        }
+    }
+    return freq;
+}
+
+static FAST_CODE void freqOverflowCallback16(timerOvrHandlerRec_t *cbRec, captureCompare_t capture){
     UNUSED(capture);
 
     freqInputPort_t *input = container_of(cbRec, freqInputPort_t, overflowCb);
@@ -191,6 +563,80 @@ static FAST_CODE void freqOverflowCallback16(timerOvrHandlerRec_t *cbRec, captur
     }
 }
 
+/**
+ * Process one measured period: gate it, integrate it, and re-range the timer.
+ *
+ * Returns true if the base clock was changed, in which case the caller must drop
+ * its capture reference (the tick scale just changed under it).
+ *
+ * Shared by the 16 and 32 bit capture paths, including the derivation of the
+ * frequency from the period. It is computed here rather than in the caller
+ * because it must account for the prescaler: the re-ranging below doubles it, so
+ * a caller that uses clock/period reports a frequency 2, 4, ... 256 times too
+ * high, depending on where the range settled. That is not a theoretical slip; it
+ * is what happened when this function was first factored out while the 32 bit
+ * path still derived its own frequency. Keep one implementation.
+ */
+static FAST_CODE bool freqProcessPeriod(freqInputPort_t *input, uint32_t period, uint8_t port)
+{
+    float freq = input->clock / (input->prescaler * period);
+
+    if (!freqAcceptPeriod(input, period, freq)) {
+        // Implausible for a rotor; hold the estimate for this one sample.
+        return false;
+    }
+
+    if (period > FREQ_PERIOD_MIN(input->period) && period < FREQ_PERIOD_MAX(input->period)) {
+        if (freq < input->minhz)
+            freq = 0;
+        if (freq < input->maxhz) {
+            // Report the two-level tracker's view of this sample. With a single
+            // level this is the sample itself, so the plain filter below keeps
+            // its old behaviour and latency.
+            UPDATE_FREQ_FILTER(input, freqFilterLevel(input, freq));
+        }
+    }
+
+    UPDATE_PERIOD_FILTER(input, period);
+
+    const uint8_t zeros = __builtin_clz(input->period * input->prescaler);
+    input->percoef = perCoeffs[zeros];
+    input->freqcoef = freqCoeffs[zeros];
+
+    if (port == debugAxis) {
+        DEBUG(FREQ_SENSOR, 0, input->freq * 1000);
+        DEBUG(FREQ_SENSOR, 1, freq * 1000);
+        DEBUG(FREQ_SENSOR, 2, input->period);
+        DEBUG(FREQ_SENSOR, 3, period);
+        DEBUG(FREQ_SENSOR, 4, zeros);
+        if (!input->timer32)
+            DEBUG(FREQ_SENSOR, 5, 32 - __builtin_clz(input->prescaler));
+        // Two-level tracker: 6 = level separation in per-mille, 7 = flip mode.
+        DEBUG(FREQ_SENSOR, 6, (input->levelValid == 0x03 && input->level[0] > 0.0f) ?
+                              fabsf(input->level[1] - input->level[0]) / input->level[0] * 1000.0f : 0.0f);
+        DEBUG(FREQ_SENSOR, 7, (input->levelValid == 0x03 && input->levelAge <= input->levelAlive) ? 1 : 0);
+    }
+
+    // Filtered period out of range. Change prescaler.
+    if (input->period < FREQ_SHIFT_MIN && input->prescaler > FREQ_PRESCALER_MIN) {
+        freqSetBaseClock(input, input->prescaler >> 1);
+        input->period <<= 1;
+        // The gate compares raw tick counts, so its reference has to be rescaled
+        // with the timer; otherwise every re-range would look like a 100% glitch.
+        input->periodRef <<= 1;
+        return true;
+    }
+
+    if (input->period > FREQ_SHIFT_MAX && input->prescaler < FREQ_PRESCALER_MAX) {
+        freqSetBaseClock(input, input->prescaler << 1);
+        input->period >>= 1;
+        input->periodRef >>= 1;
+        return true;
+    }
+
+    return false;
+}
+
 static FAST_CODE void freqEdgeCallback16(timerCCHandlerRec_t *cbRec, captureCompare_t capture)
 {
     freqInputPort_t *input = container_of(cbRec, freqInputPort_t, edgeCb);
@@ -200,41 +646,8 @@ static FAST_CODE void freqEdgeCallback16(timerCCHandlerRec_t *cbRec, captureComp
             // Must use uint16 here because of wraparound
             const uint16_t period = capture - input->capture;
             if (period) {
-                float freq = input->clock / (input->prescaler * period);
-                if (period > FREQ_PERIOD_MIN(input->period) && period < FREQ_PERIOD_MAX(input->period)) {
-                    if (freq < input->minhz)
-                        freq = 0;
-                    if (freq < input->maxhz)
-                        UPDATE_FREQ_FILTER(input, freq);
-                }
-
-                UPDATE_PERIOD_FILTER(input, period);
-
-                const uint8_t zeros = __builtin_clz(input->period * input->prescaler);
-                input->percoef = perCoeffs[zeros];
-                input->freqcoef = freqCoeffs[zeros];
-
-                const uint8_t port = input - freqInputPorts;
-                if (port == debugAxis) {
-                    DEBUG(FREQ_SENSOR, 0, input->freq * 1000);
-                    DEBUG(FREQ_SENSOR, 1, freq * 1000);
-                    DEBUG(FREQ_SENSOR, 2, input->period);
-                    DEBUG(FREQ_SENSOR, 3, period);
-                    DEBUG(FREQ_SENSOR, 4, zeros);
-                    DEBUG(FREQ_SENSOR, 5, 32 - __builtin_clz(input->prescaler));
-                }
-
-                // Filtered period out of range. Change prescaler.
-                if (input->period < FREQ_SHIFT_MIN && input->prescaler > FREQ_PRESCALER_MIN) {
-                    freqSetBaseClock(input, input->prescaler >> 1);
-                    input->period <<= 1;
+                if (freqProcessPeriod(input, period, input - freqInputPorts))
                     capture = 0;
-                }
-                else if (input->period > FREQ_SHIFT_MAX && input->prescaler < FREQ_PRESCALER_MAX) {
-                    freqSetBaseClock(input, input->prescaler << 1);
-                    input->period >>= 1;
-                    capture = 0;
-                }
             }
         }
 
@@ -250,35 +663,16 @@ static FAST_CODE void freqEdgeCallback32(timerCCHandlerRec_t *cbRec, captureComp
 
     if (input->enabled) {
         const uint32_t capture = *timerChCCR(input->timerHardware);
+        bool keepBaseline = true;
         if (input->capture) {
             const uint32_t period = capture - input->capture;
             if (period) {
-                float freq = input->clock / period;
-                if (period > FREQ_PERIOD_MIN(input->period) && period < FREQ_PERIOD_MAX(input->period)) {
-                    if (freq < input->minhz)
-                        freq = 0;
-                    if (freq < input->maxhz)
-                        UPDATE_FREQ_FILTER(input, freq);
-                }
-
-                UPDATE_PERIOD_FILTER(input, period);
-
-                const uint8_t zeros = __builtin_clz(input->period);
-                input->percoef = perCoeffs[zeros];
-                input->freqcoef = freqCoeffs[zeros];
-
-                const uint8_t port = input - freqInputPorts;
-                if (port == debugAxis) {
-                    DEBUG(FREQ_SENSOR, 0, input->freq * 1000);
-                    DEBUG(FREQ_SENSOR, 1, freq * 1000);
-                    DEBUG(FREQ_SENSOR, 2, input->period);
-                    DEBUG(FREQ_SENSOR, 3, period);
-                    DEBUG(FREQ_SENSOR, 4, zeros);
-                }
+                if (freqProcessPeriod(input, period, input - freqInputPorts))
+                    keepBaseline = false;   // re-range: the next edge is a new baseline
             }
         }
 
-        input->capture = capture;
+        input->capture = keepBaseline ? capture : 0;
     }
 }
 
