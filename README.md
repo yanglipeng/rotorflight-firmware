@@ -10,17 +10,22 @@ MSP API **12.10**）为基础合并，并在其上保留本地几处修复（定
 | 机体 | AK700 |
 | 飞控 | FlyDragon V2.2（`board_name FLYDRAGON_V2_2`） |
 | MCU | STM32F722 · 统一目标 `STM32F7X2` · 512 KB flash |
-| 飞机里实际运行的固件 | `4.7.0 Dec  4 2026 / 09:52:26 (norevision)` · MSP API **12.10** |
-| 仓库最新构建 | `4.7.0 Dec  6 2026 / 09:57:08 (norevision)`（`obj/rotorflight_4.7.0_STM32F7X2.hex`，未刷） |
+| 飞机里实际运行的固件 | `4.7.0 Dec  6 2026 / 09:57:08 (norevision)` · MSP API **12.10** |
+| 仓库最新构建 | 同上（`obj/rotorflight_4.7.0_STM32F7X2.hex` 与 `AK700/firmware/AK700_firmware_4.7.0_20261206_rpm-gate.hex` 逐字节相同） |
 | 配套地面站 | 需 **4.7 代** Rotorflight Configurator（API 12.10；旧版会提示版本不支持） |
 | Flash 占用 | 489 836 B / 491 520 B，余 **1 684 B**（AXIM_FLASH1） |
 
-> ⚠️ **当前状态（2026-12-06）**：飞机上跑的是 `4.7.0 Dec  4 2026 / 09:52:26`，即
-> 「双电平跟踪器 + 电平跟踪出口唯一化 + 拒绝原因诊断通道」版（刷前整片备份
-> `obj/flashwork/backup_20261204_102118.bin`，刷后整片回读逐字节一致、参数区 0/16384 差异）。
-> **这一版的诊断通道有缺陷**：`freqFilterLevel()` 不被调用的帧仍写 `debug[5]/[7]`，被门限拒掉的
-> 样本则整段跳过 debug 写入，日志里记录的 held/reject 可能是上一帧的值。已在 12-06 的构建里修掉
-> （每帧先清空再写，新增 `reject=5` 表示"样本被门限拒、跟踪器未评估"），**下次刷机用 12-06 的 hex**。
+> ⚠️ **当前状态（2026-12-06 10:33 刷入）**：飞机上跑的是 `4.7.0 Dec  6 2026 / 09:57:08`。
+> 刷前整片备份 `AK700/firmware/flashwork/backup_20261206_103334.bin`；刷后整片回读逐字节一致
+> （参数区 0/16384 差异、custom defaults 保留、`diff all` 无 `NO CUSTOM DEFAULTS` 警告）。
+> CLI 状态：`debug_mode = FREQ_SENSOR`、三档 `gov_headspeed` = 1250/1800/2150、`blackbox_rate_denom = 3`，
+> 存档见 `AK700/config/AK700_cli_diff_all_20261206.txt`。
+>
+> **这一版不改变飞行行为**：判决路径与 12-04 版逐行等价，代码段 522 604 B（−80 B）。改的是诊断通道——
+> 判决值每帧先清空再写、`freqResetCapture` 一并复位、新增 `reject=5`（样本被门限拒、跟踪器未评估），
+> `debug[4]`/`debug[5]` 从 prescaler 指数/字段改为 `level[0]`(mHz)/拒绝原因，`debug[7]` 从"模型在线"
+> 改为"中点被上报"。**所以 12-06 之前的任何日志都不含拒绝码**，1800 档 40 pp 缺口的归因必须用这一版
+> 的数据。采集要求与判据见 `logs/an_1206/PLAN_collect.md`。
 >
 > 12-04 早班（补丁版、p=10）的实飞验收已定稿：2150 档平飞读数偏差 p50 0.373 %→0.093 %、
 > 真台阶 70.5→12.0 次/分、2–10 Hz 残差 10.39→3.79 rpm。详见
