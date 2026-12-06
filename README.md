@@ -16,7 +16,7 @@ MSP API **12.10**）为基础合并，并在其上保留本地几处修复（定
 | Flash 占用 | 489 836 B / 491 520 B，余 **1 684 B**（AXIM_FLASH1） |
 
 > ⚠️ **当前状态（2026-12-06 10:33 刷入）**：飞机上跑的是 `4.7.0 Dec  6 2026 / 09:57:08`。
-> 刷前整片备份 `AK700/firmware/flashwork/backup_20261206_103334.bin`；刷后整片回读逐字节一致
+> 刷前整片备份 `obj/flashwork/backup_20261206_103334.bin`；刷后整片回读逐字节一致
 > （参数区 0/16384 差异、custom defaults 保留、`diff all` 无 `NO CUSTOM DEFAULTS` 警告）。
 > CLI 状态：`debug_mode = FREQ_SENSOR`、三档 `gov_headspeed` = 1250/1800/2150、`blackbox_rate_denom = 3`，
 > 存档见 `AK700/config/AK700_cli_diff_all_20261206.txt`。
