@@ -3,6 +3,31 @@
 This file is collecting the changes in the firmware that are affecting
 the APIs or flight performance.
 
+# Unreleased
+
+## Bug Fixes
+
+- Frequency-input governor: the two-level pickup tracker no longer drops out of
+  its model on every pause in the artefact, and no longer switches the reported
+  speed between the dwell-weighted mean and a single level. That switch moved
+  the reading by the full level separation in a few samples, which the governor
+  answered with a torque pulse - the same 2-3 Hz sawtooth the tracker was added
+  to remove. Reported speed now follows one continuous value, so a step on the
+  reading is bounded by the rotor's own acceleration instead of the pickup's
+  level offset. The tolerance for recognising the second level now follows the
+  separation measured on the signal instead of a fixed 6%, which on a real
+  pickup ranges from 3.4% at the median to 9% at the worst.
+
+- Frequency-input governor diagnostics: the two-level tracker's debug channels
+  are now written for every processed period and describe that period, instead
+  of being skipped when the plausibility gate rejects a sample - which left the
+  previous sample's verdict in place for the blackbox to record. `debug[4]` and
+  `debug[5]` are repurposed: `4` carries the first tracked level in mHz, `5` the
+  reason the pair midpoint was not used (`0` it was, `1` only one level learned,
+  `2` sample on neither level, `3` levels flip faster than the artefact could,
+  `4` separation too wide, `5` sample gated before the tracker ran). Read
+  `FREQ_SENSOR` logs with that mapping.
+
 # 4.7.0
 
 ## Features

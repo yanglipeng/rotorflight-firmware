@@ -10,15 +10,21 @@ MSP API **12.10**）为基础合并，并在其上保留本地几处修复（定
 | 机体 | AK700 |
 | 飞控 | FlyDragon V2.2（`board_name FLYDRAGON_V2_2`） |
 | MCU | STM32F722 · 统一目标 `STM32F7X2` · 512 KB flash |
-| 飞机里实际运行的固件 | `4.7.0 Nov 27 2026 / 17:02:32 (norevision)` · MSP API **12.10** |
+| 飞机里实际运行的固件 | `4.7.0 Dec  4 2026 / 09:52:26 (norevision)` · MSP API **12.10** |
+| 仓库最新构建 | `4.7.0 Dec  6 2026 / 09:57:08 (norevision)`（`obj/rotorflight_4.7.0_STM32F7X2.hex`，未刷） |
 | 配套地面站 | 需 **4.7 代** Rotorflight Configurator（API 12.10；旧版会提示版本不支持） |
-| Flash 占用 | 489 676 B / 491 520 B，余 **1 844 B** |
+| Flash 占用 | 489 836 B / 491 520 B，余 **1 684 B**（AXIM_FLASH1） |
 
-> ⚠️ **当前状态（2026-11-27）**：飞机上跑的是 `4.7.0 Nov 27 2026 / 17:02:32 (norevision)`，
-> 即 [`AK700_firmware_4.7.0_20261127_rpm-gate.hex`](AK700/firmware/AK700_firmware_4.7.0_20261127_rpm-gate.hex)
-> （刷后整片回读逐字节一致）。**这一版尚未飞行验证** —— 当天 15:40 的首飞测的是它的前身（只有双电平
-> 跟踪器、没有门限分级抑制）。4.7.0 本身已于 2026-11-20 发版，启动 / custom defaults / 参数迁移均验证过，
-> 首次飞行前仍按老规矩做拆桨台架测试。
+> ⚠️ **当前状态（2026-12-06）**：飞机上跑的是 `4.7.0 Dec  4 2026 / 09:52:26`，即
+> 「双电平跟踪器 + 电平跟踪出口唯一化 + 拒绝原因诊断通道」版（刷前整片备份
+> `obj/flashwork/backup_20261204_102118.bin`，刷后整片回读逐字节一致、参数区 0/16384 差异）。
+> **这一版的诊断通道有缺陷**：`freqFilterLevel()` 不被调用的帧仍写 `debug[5]/[7]`，被门限拒掉的
+> 样本则整段跳过 debug 写入，日志里记录的 held/reject 可能是上一帧的值。已在 12-06 的构建里修掉
+> （每帧先清空再写，新增 `reject=5` 表示"样本被门限拒、跟踪器未评估"），**下次刷机用 12-06 的 hex**。
+>
+> 12-04 早班（补丁版、p=10）的实飞验收已定稿：2150 档平飞读数偏差 p50 0.373 %→0.093 %、
+> 真台阶 70.5→12.0 次/分、2–10 Hz 残差 10.39→3.79 rpm。详见
+> `logs/an_1204/REPORT_1204.md`、`logs/an_1204/REPORT_YAW.md`。
 
 > 上游说明文档保留在 [README-upstream.md](README-upstream.md)。
 
@@ -26,7 +32,8 @@ MSP API **12.10**）为基础合并，并在其上保留本地几处修复（定
 
 | 文件 | 说明 |
 | --- | --- |
-| **[`AK700/firmware/AK700_firmware_4.7.0_20261127_rpm-gate.hex`](AK700/firmware/AK700_firmware_4.7.0_20261127_rpm-gate.hex)** | **最新固件（4.7.0，2026-11-27，飞机当前）**：转速拾音「门限分级 + 双电平跟踪器」+ 超速保护分级计时。**不含 custom defaults**（`0x08002800–0x08003FFF` 不在 hex 里），请用 `downloads/flash.ps1` 刷（脚本会从芯片读出或按归档补上）；**不含参数区** |
+| **[`AK700/firmware/AK700_firmware_4.7.0_20261206_rpm-gate.hex`](AK700/firmware/AK700_firmware_4.7.0_20261206_rpm-gate.hex)** | **最新固件（4.7.0，2026-12-06，待刷）**：双电平跟踪器 + 出口唯一化 + 拒绝原因诊断通道（修掉陈旧值）。1 385 243 B，SHA256 `9C4D2EB0C0E7A917C78202D5A380096F7BDF5C2CB30BB05F083E9B2A6C57B1F9`。**不含 custom defaults**（`0x08002800–0x08003FFF` 不在 hex 里），请用 `downloads/flash.ps1` 刷；**不含参数区** |
+| [`AK700/firmware/AK700_firmware_4.7.0_20261127_rpm-gate.hex`](AK700/firmware/AK700_firmware_4.7.0_20261127_rpm-gate.hex) | 上一版（4.7.0，2026-11-27）：转速拾音「门限分级 + 双电平跟踪器」+ 超速保护分级计时。回退用 |
 | [`AK700/firmware/AK700_flash_full_512k_20261127.bin`](AK700/firmware/AK700_flash_full_512k_20261127.bin) | 2026-11-27 刷机前的整片 512 KB 备份（11-19 固件 + 当时参数 + 统计），整片回滚用 |
 | [`AK700/firmware/AK700_firmware_4.7.0_20261119.hex`](AK700/firmware/AK700_firmware_4.7.0_20261119.hex) | 上一版固件（4.7.0，2026-11-19）：已含 custom defaults（板级资源映射），可直接刷到同为 FlyDragon V2.2 的飞控；**不含参数区** |
 | [`AK700/firmware/AK700_flash_full_512k_20261119.bin`](AK700/firmware/AK700_flash_full_512k_20261119.bin) | 2026-11-19 刷机前的整片 512 KB 备份（4.6.0 固件 + 当日参数 + 154 次飞行统计），整片回滚用 |
