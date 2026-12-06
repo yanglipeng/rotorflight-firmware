@@ -20,6 +20,13 @@ change can target the one that actually binds. Codes 1..4 are the tracker's own
 verdicts; 5 means the sample was rejected by the plausibility gate before the
 tracker saw it, which is a different failure and is reported separately. Everything here is a count
 or a quantile of logged values, no replay or model.
+
+Only logs from the 2026-12-06 build or later carry these channels. Before that
+debug[4] and debug[5] held the prescaler exponent and the prescaler, and debug[7]
+meant "the two-level model is live", not "the midpoint is being reported" - the
+87.3 % / 98.9 % engagement quoted for 12-03 and 12-04 is that older flag, so it
+says nothing about which gate rejected the pair. The script refuses those logs
+rather than relabelling a prescaler histogram.
 """
 
 import sys
@@ -76,7 +83,21 @@ def main(path):
     if missing:
         print(f'{path}: no {sorted(missing)} - exported before the diagnostic build')
         return
-    hs, rej, held = d['headspeed'], d['debug5'], d['debug7']
+
+    # The columns exist in every build since 11-27, but they only carry the
+    # tracker state since 12-06. Before that debug[4] was the prescaler exponent
+    # (0..31) and debug[5] the prescaler itself, so a histogram of debug[5] would
+    # be a prescaler histogram wearing the reject-code labels. Gate on the
+    # magnitude of debug[4]: level[0] is the pickup frequency in mHz, i.e. above
+    # 100 000 for any headspeed over about 120 rpm, and an exponent never is.
+    hs = d['headspeed']
+    moving = hs > 1000
+    if moving.sum() > 100 and np.median(d['debug4'][moving]) < 100000:
+        print(f'{path}: debug[4] is not level[0] - built before 2026-12-06, so '
+              f'debug[5] is the prescaler field, not the reject code. Nothing to decode.')
+        return
+
+    rej, held = d['debug5'], d['debug7']
     raw, lvl0 = d['debug1'], d['debug4']
     sep, rep, tgt = d['debug6'], d['debug0'], d['govTarget']
 
