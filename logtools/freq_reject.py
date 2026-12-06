@@ -15,8 +15,10 @@ Channel map on that build:
     debug[6]  measured separation, per-mille
     debug[7]  levelHeld
 
-The point of the run is to split the held=0 time into the four gates, so the
-next change can target the gate that actually binds. Everything here is a count
+The point of the run is to split the held=0 time into the gates, so the next
+change can target the one that actually binds. Codes 1..4 are the tracker's own
+verdicts; 5 means the sample was rejected by the plausibility gate before the
+tracker saw it, which is a different failure and is reported separately. Everything here is a count
 or a quantile of logged values, no replay or model.
 """
 
@@ -29,6 +31,7 @@ REJECT_NAME = {
     2: 'sample off both levels',
     3: 'dwell below MIN_DWELL',
     4: 'separation above SEP_MAX',
+    5: 'gated before the tracker ran',
 }
 
 
