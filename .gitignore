@@ -50,3 +50,6 @@ ubuntu*.log
 
 # EEPROM image file (created by SITL)
 eeprom.bin
+
+# machine-local cache written by fctools/flash.ps1
+fctools/.dfu-util.path
