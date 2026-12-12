@@ -52,9 +52,10 @@ the APIs or flight performance.
   previous sample's verdict in place for the blackbox to record. `debug[4]` and
   `debug[5]` are repurposed: `4` carries the first tracked level in mHz, `5` the
   reason the pair midpoint was not used (`0` it was, `1` only one level learned,
-  `2` sample on neither level, `3` levels flip faster than the artefact could,
-  `4` separation too wide, `5` sample gated before the tracker ran). Read
-  `FREQ_SENSOR` logs with that mapping.
+  `3` a pair is known but no dwell has been measured yet, `4` separation too
+  wide, `5` sample gated before the tracker ran; `2`, which used to mean "sample
+  on neither level", is retired and is never produced). Read `FREQ_SENSOR` logs
+  with that mapping.
 
 # 4.7.0
 

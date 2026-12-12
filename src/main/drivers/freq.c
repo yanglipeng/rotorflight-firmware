@@ -160,21 +160,19 @@
  *
  * So track the two levels explicitly. Each sample is classified against the
  * current level; a sample that lands on the other known level is a flip, and
- * while flips keep arriving the reported value is the dwell-weighted mean of the
- * two levels - the true interval, without the ripple. When no flip has been seen
- * for a while (the pickup settled, or the speed really changed) the tracker
- * falls back to the plain sample, so pickups without this artefact keep exactly
- * the old behaviour and latency.
+ * while a pair is known the reported value is the dwell-weighted mean of the two
+ * levels - the true interval, without the ripple. Until a second level has been
+ * learned the tracker passes the plain sample through, so pickups without this
+ * artefact keep exactly the old behaviour and latency.
  *
  * Everything here is a ratio or a sample count, so nothing is specific to one
  * airframe or pickup:
- *   - the level separation limit follows the current frequency (1/f^2), the
- *     same shape as the physical limit on how fast a rotor can change speed, so
- *     a genuine change stays inside it and a quantisation step never does;
- *   - the flip memory is a multiple of the dwell that was just measured, so it
- *     adapts to whatever the pickup is doing;
+ *   - the band around each level is a fraction of the measured separation, so
+ *     the two bands can never reach each other (FREQ_LEVEL_BAND_GAIN);
  *   - a new level only needs a few samples to be accepted, because a level step
- *     is instantaneous while a real speed change is spread over many edges.
+ *     is instantaneous while a real speed change is spread over many edges;
+ *   - the reported value is one continuous signal, so handing the target between
+ *     mean and sample cannot put a step on it (FREQ_LEVEL_OUT_ALPHA).
  */
 #define FREQ_LEVEL_COEF       15000.0f  // 1/f^2 term: 1.2% at 1100 Hz, 15% at 320 Hz
 #define FREQ_LEVEL_MIN        0.012f    // level separation floor, at speed
@@ -196,9 +194,6 @@
 #define FREQ_LEVEL_CAND_GAIN  3         // evidence per sample that is off both levels
 #define FREQ_LEVEL_CAND_DECAY 1         // evidence lost per sample that is on a level
 #define FREQ_LEVEL_CAND_EV_MIN 14       // evidence before a new level is accepted
-#define FREQ_LEVEL_ALIVE_MIN  10        // flip memory, samples
-#define FREQ_LEVEL_ALIVE_MUL  8         // ... or this many measured dwells
-#define FREQ_LEVEL_ALIVE_MAX  2000
 
 /*
  * Half-width of the band around each level, as a fraction of the measured
@@ -312,15 +307,15 @@ typedef struct {
     uint8_t  levelCur;          // level the signal is on right now
     uint16_t levelRun;          // samples held on the current level
     uint16_t levelCandEv;       // evidence for the candidate level
-    uint16_t levelAge;          // samples since the last flip
     uint16_t levelBridge;       // consecutive samples on the bridge between the bands
-    uint16_t levelAlive;        // how long a flip pattern stays credible
 
     float    levelOut;          // value actually reported, continuous
     bool     levelOutValid;     // levelOut has been primed
     bool     levelHeld;         // the dwell-weighted mean is being reported
-    uint8_t  levelReject;       // why it is not: 0 held, 1..4 tracker verdicts,
-                                // 5 the sample was gated before the tracker ran
+    uint8_t  levelReject;       // why the mean is not reported: 0 held, 1 only one
+                                // level, 3 no dwell measured yet, 4 separation too
+                                // wide, 5 the sample was gated before the tracker
+                                // ran (2 is retired)
 
     uint32_t timeout;
     uint32_t overflows;
@@ -402,8 +397,6 @@ static void freqResetCapture(freqInputPort_t *input, uint8_t port)
     input->levelCur = 0;
     input->levelRun = 0;
     input->levelCandEv = 0;
-    input->levelAge = FREQ_LEVEL_ALIVE_MAX;
-    input->levelAlive = FREQ_LEVEL_ALIVE_MIN;
     input->levelBridge = 0;
 
     input->levelOut = 0.0f;
@@ -579,8 +572,6 @@ static FAST_CODE float freqFilterLevel(freqInputPort_t *input, float freq)
         input->levelCur = 0;
         input->levelRun = 0;
         input->levelCandEv = 0;
-        input->levelAge = FREQ_LEVEL_ALIVE_MAX;
-        input->levelAlive = FREQ_LEVEL_ALIVE_MIN;
         input->levelBridge = 0;
         input->levelHeld = false;
         input->levelReject = 1;
@@ -595,8 +586,6 @@ static FAST_CODE float freqFilterLevel(freqInputPort_t *input, float freq)
         input->level[input->levelCur] += (freq - input->level[input->levelCur]) * FREQ_LEVEL_ALPHA;
         if (input->levelRun < UINT16_MAX)
             input->levelRun++;
-        if (input->levelAge < UINT16_MAX)
-            input->levelAge++;
         // A sample on a known level is evidence against a new one.
         if (input->levelCandEv > FREQ_LEVEL_CAND_DECAY)
             input->levelCandEv -= FREQ_LEVEL_CAND_DECAY;
@@ -605,16 +594,16 @@ static FAST_CODE float freqFilterLevel(freqInputPort_t *input, float freq)
     }
     else if (pair && fabsf(freq - input->level[other]) <= input->level[other] * step) {
         // The signal is on the other level: a flip. Remember how long the level
-        // that was just left had been held - that measured dwell is also what
-        // says how long the flip pattern stays credible.
+        // that was just left had been held - that measured dwell is what weights
+        // the mean, and it is also the only dwell bookkeeping the tracker keeps.
         //
         // Note there is deliberately no age check here. Requiring the flip to
-        // arrive within levelAlive made the tracker drop out of the two-level
-        // model during any pause in the burst: the sample was then neither
-        // "current level" nor "other level", so it fell into the candidate
-        // branch, which needs FREQ_LEVEL_CAND_EV_MIN samples and then resets the
-        // model - a step on the reported value. A sample sitting on a known
-        // level is part of the pair whenever it arrives.
+        // arrive within a remembered interval made the tracker drop out of the
+        // two-level model during any pause in the burst: the sample was then
+        // neither "current level" nor "other level", so it fell into the
+        // candidate branch, which needs FREQ_LEVEL_CAND_EV_MIN samples and then
+        // resets the model - a step on the reported value. A sample sitting on a
+        // known level is part of the pair whenever it arrives.
         input->levelBridge = 0;
         input->level[other] += (freq - input->level[other]) * FREQ_LEVEL_ALPHA;
         input->levelDwell[input->levelCur] +=
@@ -622,9 +611,6 @@ static FAST_CODE float freqFilterLevel(freqInputPort_t *input, float freq)
         input->levelCur = other;
         input->levelRun = 0;
         input->levelCandEv = 0;
-        input->levelAge = 0;
-        input->levelAlive = (uint16_t)constrainf((float)FREQ_LEVEL_ALIVE_MUL * input->levelDwell[input->levelCur],
-                                                 FREQ_LEVEL_ALIVE_MIN, FREQ_LEVEL_ALIVE_MAX);
     }
     else if (pair && input->levelBridge < FREQ_LEVEL_BRIDGE_MAX &&
              freq > fminf(input->level[0], input->level[1]) &&
@@ -637,8 +623,6 @@ static FAST_CODE float freqFilterLevel(freqInputPort_t *input, float freq)
             input->levelBridge++;
         if (input->levelRun < UINT16_MAX)
             input->levelRun++;
-        if (input->levelAge < UINT16_MAX)
-            input->levelAge++;
     }
     else {
         input->levelBridge = 0;
@@ -672,11 +656,8 @@ static FAST_CODE float freqFilterLevel(freqInputPort_t *input, float freq)
                     ((float)input->levelRun - input->levelDwell[input->levelCur]) * FREQ_LEVEL_DUTY_ALPHA;
                 input->levelCur = other;
                 input->levelRun = 0;
-                input->levelAge = 0;
             }
             input->levelCandEv = 0;
-            input->levelAlive = (uint16_t)constrainf((float)FREQ_LEVEL_ALIVE_MUL * fmaxf(input->levelDwell[0], input->levelDwell[1]),
-                                                     FREQ_LEVEL_ALIVE_MIN, FREQ_LEVEL_ALIVE_MAX);
         }
     }
 
@@ -842,7 +823,7 @@ static FAST_CODE bool freqProcessPeriod(freqInputPort_t *input, uint32_t period,
         // 4 and 5 were the prescaler exponents. Both are carried temporarily by
         // the two-level tracker diagnostics instead: 4 = level[0] in mHz, so it
         // can be compared against debug[1] sample by sample, and 5 = why the
-        // midpoint was not used (0 = it was, 1..4 = see levelReject,
+        // midpoint was not used (0 = it was, 1 / 3 / 4 = see levelReject,
         // 5 = the sample was gated and the tracker never saw it).
         DEBUG(FREQ_SENSOR, 4, input->level[0] * 1000.0f);
         DEBUG(FREQ_SENSOR, 5, input->levelReject);

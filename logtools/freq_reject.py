@@ -11,13 +11,15 @@ Channel map on that build:
     debug[0]  reported frequency, mHz
     debug[1]  this sample, mHz
     debug[4]  level[0], mHz
-    debug[5]  levelReject: 0 held, 1 one level, 2 off both, 3 dwell, 4 separation
+    debug[5]  levelReject: 0 held, 1 one level, 3 no dwell yet, 4 separation too
+              wide, 5 gated before the tracker ran. 2 (sample off both levels)
+              is retired as of the 2026-12-12 build and never appears.
     debug[6]  measured separation, per-mille
     debug[7]  levelHeld
 
 The point of the run is to split the held=0 time into the gates, so the next
-change can target the one that actually binds. Codes 1..4 are the tracker's own
-verdicts; 5 means the sample was rejected by the plausibility gate before the
+change can target the one that actually binds. Codes 1, 3 and 4 are the tracker's
+own verdicts; 5 means the sample was rejected by the plausibility gate before the
 tracker saw it, which is a different failure and is reported separately. Everything here is a count
 or a quantile of logged values, no replay or model.
 
@@ -35,8 +37,8 @@ import numpy as np
 REJECT_NAME = {
     0: 'held (midpoint reported)',
     1: 'one level only',
-    2: 'sample off both levels',
-    3: 'dwell below MIN_DWELL',
+    2: 'retired (no longer produced)',
+    3: 'pair known, no dwell measured yet',
     4: 'separation above SEP_MAX',
     5: 'gated before the tracker ran',
 }
