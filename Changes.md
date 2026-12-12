@@ -7,6 +7,34 @@ the APIs or flight performance.
 
 ## Bug Fixes
 
+- Frequency-input governor: the two-level pickup tracker no longer collapses its
+  own level estimates. The band around each level followed the absolute frequency
+  (a 1/f^2 step of 1.5% at 1000 Hz), so once the two estimates had drifted
+  towards each other a sample on one level fell inside the other's band and
+  dragged that estimate across; the separation then shrank, the band shrank with
+  it, and the two estimates met in the middle. Measured on a hover log the
+  separation fell from 5.4% to 2.1%, the artefact's own level then matched
+  neither band, and five samples later the pair was destroyed - leaving the
+  output on a bare sample for the rest of the burst, which is a 5% step on the
+  reported speed. The band is now a fraction of the measured separation, so the
+  two can never reach each other, and a sample on the bridge between the two
+  bands no longer moves either estimate. Replaying the log's own edge stream, the
+  ripple the governor sees after its input filter falls from 1.00% / 0.73% /
+  0.61% to 0.27% / 0.49% / 0.25% at 1250 / 1800 / 2150 rpm, and the 99th
+  percentile frame-to-frame step from 0.06% / 0.25% / 0.27% to 0.01% / 0.04% /
+  0.01%.
+
+- Frequency-input governor: the dwell-weighted mean is now reported whenever a
+  pair is known, instead of only while the sample lands on a level and the dwell
+  is long enough. Either test hands the output back to a bare sample, which is
+  one of the two levels, so the reported speed moved by a whole separation
+  between two consecutive edges. A genuine speed change is not held back by
+  this: it moves the signal off both bands, the candidate branch adopts it
+  within a few edges and drops the pair. On a synthetic 4% droop the reading is
+  within 1% of the new speed after 54 ms, against 34 ms with the mean never
+  reported. The dwell estimate is also slower (0.35 to 0.15 per flip), because
+  the mean moves with the artefact's duty cycle and the rotor does not.
+
 - Frequency-input governor: the two-level pickup tracker no longer drops out of
   its model on every pause in the artefact, and no longer switches the reported
   speed between the dwell-weighted mean and a single level. That switch moved

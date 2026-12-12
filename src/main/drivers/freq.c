@@ -180,7 +180,18 @@
 #define FREQ_LEVEL_MIN        0.012f    // level separation floor, at speed
 #define FREQ_LEVEL_MAX        0.15f     // cap, only below ~320 Hz
 #define FREQ_LEVEL_ALPHA      0.12f     // level estimate time constant, samples
-#define FREQ_LEVEL_DUTY_ALPHA 0.35f     // dwell estimate time constant, flips
+/*
+ * Dwell estimate time constant, in flips.
+ *
+ * The dwell-weighted mean moves with the duty cycle of the artefact, so a fast
+ * dwell estimate turns every change of burst rate into a change of the reported
+ * speed. The rotor does not change with it. Sweeping this over the measured
+ * hover streams gave a governor-visible ripple of 1.53% / 3.16% / 1.65% at
+ * 0.35 and 1.17% / 2.23% / 1.06% at 0.15 (1250 / 1800 / 2150 rpm); going
+ * slower than that stops tracking the duty at all and the 1800 rpm case gets
+ * worse again.
+ */
+#define FREQ_LEVEL_DUTY_ALPHA 0.15f     // dwell estimate time constant, flips
 #define FREQ_LEVEL_CAND_ALPHA 0.30f     // candidate level estimate, samples
 #define FREQ_LEVEL_CAND_GAIN  3         // evidence per sample that is off both levels
 #define FREQ_LEVEL_CAND_DECAY 1         // evidence lost per sample that is on a level
@@ -188,58 +199,53 @@
 #define FREQ_LEVEL_ALIVE_MIN  10        // flip memory, samples
 #define FREQ_LEVEL_ALIVE_MUL  8         // ... or this many measured dwells
 #define FREQ_LEVEL_ALIVE_MAX  2000
-#define FREQ_LEVEL_MIN_DWELL  16        // only flips slower than the plain filter matter
 
 /*
- * How far apart the two levels may be and still be recognised as a flip.
+ * Half-width of the band around each level, as a fraction of the measured
+ * separation, and its cap.
+ *
+ * The band has to be tied to the separation rather than to the absolute
+ * frequency. A band that follows the 1/f^2 step reaches the other level once
+ * the two estimates have drifted towards each other, so a sample on one level
+ * is taken for the other and drags its estimate across; the separation then
+ * shrinks, the band shrinks with it, and the two estimates collapse onto the
+ * middle. That is what was measured: the separation fell from 5.4% to 2.1%, the
+ * artefact's own level stopped matching either band, and five samples later the
+ * pair was destroyed - leaving the output on a bare sample for the rest of the
+ * burst, which is a 5% step on the reported speed.
+ *
+ * Below half the separation the two bands cannot meet, so the collapse cannot
+ * start. The cap keeps a large measured separation from widening the band
+ * without limit.
+ */
+#define FREQ_LEVEL_BAND_GAIN   0.40f
+#define FREQ_LEVEL_BAND_MAX    0.06f
+
+/*
+ * Longest run of samples on the bridge between the two bands that is still
+ * taken for the artefact.
+ *
+ * A sample on the bridge carries no information about either level centre, so
+ * it must not move an estimate - but it is part of the pair, so the pair mean
+ * keeps being reported through it. Measured on the hover log the bridge holds
+ * 0.7 to 1.1% of the samples and never for more than 4 consecutive edges, so a
+ * limit of 16 leaves the artefact untouched while a genuine speed change that
+ * happens to land between the two levels is recognised as one within 16 ms
+ * instead of being absorbed into the pair.
+ */
+#define FREQ_LEVEL_BRIDGE_MAX  16
+
+/*
+ * Widest separation that is still taken for the pickup's own dither.
  *
  * This cannot be FREQ_LEVEL_MIN, which is the *smallest* separation worth
  * tracking, and it cannot be derived from the current frequency the way the
  * physical gate is: the separation is a property of the pickup, not of the
- * rotor. Reusing the physical tolerance here was what kept the tracker from
- * ever engaging on this airframe.
- *
- * The value is only used while the second level is still being learned. Once
- * both levels are known the tolerance follows the separation actually measured
- * (FREQ_LEVEL_SEP_GAIN below), because the separation of a real pickup is not a
- * constant: it is 3.4% at 2150 head speed on this airframe, but it reaches 5.4%
- * at the 99th percentile and 9% at the worst, and it changes with the head
- * speed as well. A fixed 6% left every sample above that unmatched, so the
- * tracker fell out of the two-level model exactly when the artefact was worst.
+ * rotor. Past this the two levels are too far apart to be one rotor's edge
+ * intervals and the pair is not trusted, so the reading falls back to the plain
+ * sample - a step, which is the safer of the two failures.
  */
-#define FREQ_LEVEL_SEP_MAX    0.12f     // widest level separation recognised
-
-/*
- * Flip tolerance once both levels are known, as a multiple of the measured
- * separation.
- *
- * Too narrow and the window around each level does not reach the other, so a
- * sample sitting between the two levels matches neither. It then falls into the
- * candidate branch, which accumulates evidence and resets the model - the step
- * this tracker exists to remove. The smallest value that keeps the two windows
- * touching is (1 - step) * other / current / separation, about 0.70 for the
- * 3.8% separation measured on this airframe.
- *
- * Too wide and a genuine speed change lands inside the other level's window and
- * is taken for a flip, which drags that level estimate onto the new speed and
- * so retires the pair the artefact is being averaged against. At 1.3 a drift of
- * only 1% reaches the other level's window.
- *
- * Between those bounds the exact value barely matters: with an accurate level
- * estimate the samples land on the levels rather than between them, so the
- * tolerance is idle. That was checked by replaying a synthetic two-level signal
- * (3.8% spacing, high level 19% of the time, as measured) at 0.75 and at 1.3 -
- * the reported value, the steady offset and the response to a 3% droop came out
- * identical. 0.75 is used because it sits at the lower bound, so a drifting
- * estimate is retired sooner rather than later.
- *
- * The absolute cap stops a large measured separation from widening the band
- * without limit. Past about 4.7% separation the two bounds cannot both be met,
- * and the tracker then behaves as it does without the patch - a step, which is
- * the safer of the two failures.
- */
-#define FREQ_LEVEL_SEP_GAIN     0.75f
-#define FREQ_LEVEL_FLIP_TOL_MAX 0.035f
+#define FREQ_LEVEL_SEP_MAX    0.12f
 
 /*
  * Rate at which the reported value is allowed to move toward its target, in
@@ -307,6 +313,7 @@ typedef struct {
     uint16_t levelRun;          // samples held on the current level
     uint16_t levelCandEv;       // evidence for the candidate level
     uint16_t levelAge;          // samples since the last flip
+    uint16_t levelBridge;       // consecutive samples on the bridge between the bands
     uint16_t levelAlive;        // how long a flip pattern stays credible
 
     float    levelOut;          // value actually reported, continuous
@@ -397,6 +404,7 @@ static void freqResetCapture(freqInputPort_t *input, uint8_t port)
     input->levelCandEv = 0;
     input->levelAge = FREQ_LEVEL_ALIVE_MAX;
     input->levelAlive = FREQ_LEVEL_ALIVE_MIN;
+    input->levelBridge = 0;
 
     input->levelOut = 0.0f;
     input->levelOutValid = false;
@@ -530,22 +538,36 @@ static FAST_CODE float freqLevelSeparation(const freqInputPort_t *input)
  * Classify one accepted edge against the two-level model and return the
  * frequency to report.
  *
- * Returns the plain sample while the signal is a single level, so a pickup
- * without the artefact keeps exactly the old behaviour and latency. While the
- * sample sits on one of two known levels it returns their dwell-weighted mean,
- * which is the value that belongs to the rotor.
+ * Returns the plain sample while only one level is known, so a pickup without
+ * the artefact keeps exactly the old behaviour and latency. Once a pair has
+ * been learned it returns their dwell-weighted mean, which is the value that
+ * belongs to the rotor.
+ *
+ * The measured signal is two edge-interval levels a few percent apart plus a
+ * thin bridge of intermediate samples between them, and the classification has
+ * to survive that shape:
+ *
+ *  - a band around each level that is a fraction of the measured separation
+ *    cannot reach the other level, so a sample on one level is never taken for
+ *    the other and dragged across. A band tied to the absolute frequency can,
+ *    and did: the two estimates collapsed onto each other, the artefact's own
+ *    level stopped matching either band, and the pair was destroyed a few
+ *    samples later.
+ *
+ *  - a sample on the bridge says nothing about either level centre, so it must
+ *    not move an estimate; it is still part of the pair, so the mean keeps
+ *    being reported through it.
  */
 static FAST_CODE float freqFilterLevel(freqInputPort_t *input, float freq)
 {
-    float step = FREQ_LEVEL_COEF / (freq * freq);
-    step = constrainf(step, FREQ_LEVEL_MIN, FREQ_LEVEL_MAX);
-
-    // While the second level is still being learned the tolerance has to be
-    // wide; once both are known it follows the separation actually measured.
-    float flipTol = FREQ_LEVEL_SEP_MAX;
-    if (input->levelValid == 0x03) {
-        flipTol = constrainf(FREQ_LEVEL_SEP_GAIN * freqLevelSeparation(input),
-                             FREQ_LEVEL_MIN, FREQ_LEVEL_FLIP_TOL_MAX);
+    // Band half-width around each level. With one level it is the physical
+    // 1/f^2 step, so a pickup without the artefact keeps exactly the old
+    // behaviour and latency; with a pair it follows the measured separation.
+    const bool pair = (input->levelValid == 0x03);
+    float step = constrainf(FREQ_LEVEL_COEF / (freq * freq), FREQ_LEVEL_MIN, FREQ_LEVEL_MAX);
+    if (pair) {
+        step = constrainf(FREQ_LEVEL_BAND_GAIN * freqLevelSeparation(input),
+                          FREQ_LEVEL_MIN, FREQ_LEVEL_BAND_MAX);
     }
 
     if (!input->levelValid) {
@@ -559,17 +581,17 @@ static FAST_CODE float freqFilterLevel(freqInputPort_t *input, float freq)
         input->levelCandEv = 0;
         input->levelAge = FREQ_LEVEL_ALIVE_MAX;
         input->levelAlive = FREQ_LEVEL_ALIVE_MIN;
+        input->levelBridge = 0;
         input->levelHeld = false;
         input->levelReject = 1;
         return freq;
     }
 
     const uint8_t other = 1 - input->levelCur;
-    bool onPair = false;
 
     if (fabsf(freq - input->level[input->levelCur]) <= input->level[input->levelCur] * step) {
         // Still on the current level: follow it.
-        onPair = true;
+        input->levelBridge = 0;
         input->level[input->levelCur] += (freq - input->level[input->levelCur]) * FREQ_LEVEL_ALPHA;
         if (input->levelRun < UINT16_MAX)
             input->levelRun++;
@@ -581,8 +603,7 @@ static FAST_CODE float freqFilterLevel(freqInputPort_t *input, float freq)
         else
             input->levelCandEv = 0;
     }
-    else if ((input->levelValid & (1 << other)) &&
-             fabsf(freq - input->level[other]) <= input->level[other] * flipTol) {
+    else if (pair && fabsf(freq - input->level[other]) <= input->level[other] * step) {
         // The signal is on the other level: a flip. Remember how long the level
         // that was just left had been held - that measured dwell is also what
         // says how long the flip pattern stays credible.
@@ -594,7 +615,7 @@ static FAST_CODE float freqFilterLevel(freqInputPort_t *input, float freq)
         // branch, which needs FREQ_LEVEL_CAND_EV_MIN samples and then resets the
         // model - a step on the reported value. A sample sitting on a known
         // level is part of the pair whenever it arrives.
-        onPair = true;
+        input->levelBridge = 0;
         input->level[other] += (freq - input->level[other]) * FREQ_LEVEL_ALPHA;
         input->levelDwell[input->levelCur] +=
             ((float)input->levelRun - input->levelDwell[input->levelCur]) * FREQ_LEVEL_DUTY_ALPHA;
@@ -605,7 +626,22 @@ static FAST_CODE float freqFilterLevel(freqInputPort_t *input, float freq)
         input->levelAlive = (uint16_t)constrainf((float)FREQ_LEVEL_ALIVE_MUL * input->levelDwell[input->levelCur],
                                                  FREQ_LEVEL_ALIVE_MIN, FREQ_LEVEL_ALIVE_MAX);
     }
+    else if (pair && input->levelBridge < FREQ_LEVEL_BRIDGE_MAX &&
+             freq > fminf(input->level[0], input->level[1]) &&
+             freq < fmaxf(input->level[0], input->level[1])) {
+        // On the bridge between the two bands: part of the pair, so the mean
+        // keeps being reported, but it says nothing about either level centre,
+        // so neither estimate moves. Without this the bridge samples were
+        // handed to the candidate branch, which is what destroyed the pair.
+        if (input->levelBridge < UINT16_MAX)
+            input->levelBridge++;
+        if (input->levelRun < UINT16_MAX)
+            input->levelRun++;
+        if (input->levelAge < UINT16_MAX)
+            input->levelAge++;
+    }
     else {
+        input->levelBridge = 0;
         // Off both levels: a step that is neither the current level nor a known
         // flip. Collect evidence for a candidate level. A real speed change is
         // spread over many edges and never lands here, and a pickup artefact
@@ -653,52 +689,49 @@ static FAST_CODE float freqFilterLevel(freqInputPort_t *input, float freq)
      * moving the result. Measured on a flat hover it sits within 1 rpm of the
      * raw sample median.
      *
-     * What matters is *when* the mean may be reported. It used to require the
-     * last flip to be younger than levelAlive; when a burst paused for longer
-     * than that, the code handed the output to a bare sample. A bare sample is
-     * one of the two levels, so the reported speed moved by a whole separation
-     * between two consecutive edges - the step this tracker exists to remove,
-     * and the one measured in the 12-03 logs (flip 1->0 in the same frame the
-     * reported speed stepped).
+     * What matters is *when* the mean may be reported. It used to depend on the
+     * sample landing on a level and on the dwell being long enough, and either
+     * test hands the output back to a bare sample - one of the two levels, so
+     * the reported speed moves by a whole separation between two consecutive
+     * edges. That is the step this tracker exists to remove, and it was measured
+     * on the hover log: the reading spent 25% of the 1250 rpm window above the
+     * rotor's own level and reached the artefact's level at the 99th percentile.
      *
-     * So the test is not the age but the sample itself: while the sample sits on
-     * one of the two tracked levels, the pair is live and the mean is reported.
-     * A sample that is on neither level is a real speed change and is passed
-     * through, which is what keeps a stale pair from holding the reading back.
+     * So while a pair is known the mean is simply what is reported. A genuine
+     * speed change is not held back by that: it moves the signal off both bands,
+     * the candidate branch adopts it within a few edges and drops the pair, and
+     * the output goes back to the plain sample. Measured on a 4% droop that
+     * takes 54 ms, against 34 ms with the pair never reported at all.
      */
     float target = freq;
 
     input->levelHeld = false;
 
-    // Why the midpoint is not reported. Diagnostic only - nothing below reads
-    // it, it is exported on debug[5] so a log can say which gate rejected the
-    // pair instead of leaving it to inference. 1 = only one level learned,
-    // 2 = the sample is on neither level, 3 = the levels flip faster than the
-    // artefact could (dwell below FREQ_LEVEL_MIN_DWELL), 4 = the separation is
-    // too wide to be an artefact, 5 = the sample never got here (see
+    // Why the mean is not reported. Diagnostic only - nothing below reads it, it
+    // is exported on debug[5] so a log can say which gate rejected the pair
+    // instead of leaving it to inference. 1 = only one level learned, 3 = a pair
+    // is known but no dwell has been measured yet, 4 = the separation is too
+    // wide to be an artefact, 5 = the sample never got here (see
     // FREQ_REJECT_GATED, set by the caller).
     input->levelReject = 1;
 
-    if (input->levelValid == 0x03 && onPair &&
-        fmaxf(input->levelDwell[0], input->levelDwell[1]) >= FREQ_LEVEL_MIN_DWELL &&
-        freqLevelSeparation(input) <= FREQ_LEVEL_SEP_MAX) {
-        const float dwell = input->levelDwell[0] + input->levelDwell[1];
-        if (dwell > 0.0f) {
-            target = (input->levelDwell[0] * input->level[0] +
-                      input->levelDwell[1] * input->level[1]) / dwell;
-            input->levelHeld = true;
-            input->levelReject = 0;
-        }
-    }
-    else if (input->levelValid == 0x03) {
-        if (!onPair) {
-            input->levelReject = 2;
-        }
-        else if (fmaxf(input->levelDwell[0], input->levelDwell[1]) < FREQ_LEVEL_MIN_DWELL) {
-            input->levelReject = 3;
+    if (input->levelValid == 0x03) {
+        if (freqLevelSeparation(input) > FREQ_LEVEL_SEP_MAX) {
+            // Too wide to be the pickup's own dither: not an artefact.
+            input->levelReject = 4;
         }
         else {
-            input->levelReject = 4;
+            const float dwell = input->levelDwell[0] + input->levelDwell[1];
+            if (dwell > 0.0f) {
+                target = (input->levelDwell[0] * input->level[0] +
+                          input->levelDwell[1] * input->level[1]) / dwell;
+                input->levelHeld = true;
+                input->levelReject = 0;
+            }
+            else {
+                // Pair known but no dwell measured yet: nothing to weight with.
+                input->levelReject = 3;
+            }
         }
     }
 
