@@ -140,6 +140,8 @@
  * A real speed change is continuous (well under a percent per edge), so it never
  * produces such a step and is not delayed by this at all.
  */
+#define FREQ_SLEW_LEVEL_MAX  0.10f     // widest step still eligible to be a pickup level
+#define FREQ_SLEW_CAND_SEEN  2         // recurrences at one value before it becomes a level
 #define FREQ_SLEW_BIG_STEP    0.13f     // a step this big in one edge is never real
 #define FREQ_SLEW_BIG_MARGIN  1.60f     // ... or this many times the measured dither
 #define FREQ_SLEW_MAX_ACCEL   1.00f     // fraction per second no rotor exceeds
@@ -174,6 +176,7 @@
  *   - the reported value is one continuous signal, so handing the target between
  *     mean and sample cannot put a step on it (FREQ_LEVEL_OUT_ALPHA).
  */
+#define FREQ_EDGE_K          4         // edges in the local edge-rate window
 #define FREQ_LEVEL_COEF       15000.0f  // 1/f^2 term: 1.2% at 1100 Hz, 15% at 320 Hz
 #define FREQ_LEVEL_MIN        0.012f    // level separation floor, at speed
 #define FREQ_LEVEL_MAX        0.15f     // cap, only below ~320 Hz
@@ -295,6 +298,14 @@ typedef struct {
 
     // Plausibility gate state
     uint32_t periodRef;
+    uint32_t periodRefOther;  // most recent accepted period outside periodRef's band
+    uint32_t periodCand;      // rejected period being watched as a possible level
+    uint8_t  periodCandSeen;  // how often it has recurred at the same value
+    // Local edge rate: mean period over the last FREQ_EDGE_K accepted edges.
+    float    edgeRing[FREQ_EDGE_K];
+    float    edgeSum;
+    uint8_t  edgeIdx;
+    uint8_t  edgeCount;
     uint16_t slewStrikes;
     uint16_t slewHoldStrikes;
     int8_t   slewDir;
@@ -384,6 +395,12 @@ static void freqResetCapture(freqInputPort_t *input, uint8_t port)
     input->overflows = 0;
 
     input->periodRef = 0;
+    input->periodRefOther = 0;
+    input->periodCand = 0;
+    input->periodCandSeen = 0;
+    input->edgeSum = 0.0f;
+    input->edgeIdx = 0;
+    input->edgeCount = 0;
     input->slewStrikes = 0;
     input->slewHoldStrikes = FREQ_SLEW_HOLD_MIN;
     input->slewDir = 0;
@@ -462,15 +479,40 @@ static bool freqAcceptPeriod(freqInputPort_t *input, uint32_t period, float freq
         return true;
     }
 
-    const uint32_t ref = input->periodRef;
-    const uint32_t diff = (period > ref) ? (period - ref) : (ref - period);
-
     float ratio = FREQ_SLEW_COEF / (freq * freq);
     ratio = constrainf(ratio, FREQ_SLEW_RATIO, FREQ_SLEW_MAX_RATIO);
 
-    const uint32_t allowed = (uint32_t)(ref * ratio) + FREQ_SLEW_TICKS_MIN;
+    // Plausibility is judged against the two most recent distinct periods, not
+    // against the last one alone. A pickup whose intervals alternate between two
+    // levels puts the other level a full separation away from the last accepted
+    // period, so a gate that knows only one reference rejects that level on
+    // every cycle, and the strike counter never accumulates because the signal
+    // keeps landing back on the reference and resetting it. Measured on the
+    // 1250 rpm segments that left the tracker seeing only 54-75 % of the edges,
+    // with 77-94 % of the high-level ones thrown away.
+    uint32_t ref = input->periodRef;
+    uint32_t diff = (period > ref) ? (period - ref) : (ref - period);
+    uint32_t allowed = (uint32_t)(ref * ratio) + FREQ_SLEW_TICKS_MIN;
+    bool onOther = false;
+
+    if (diff > allowed && input->periodRefOther) {
+        const uint32_t o = input->periodRefOther;
+        const uint32_t od = (period > o) ? (period - o) : (o - period);
+        const uint32_t oa = (uint32_t)(o * ratio) + FREQ_SLEW_TICKS_MIN;
+        if (od <= oa) {
+            onOther = true;
+            ref = o;
+            diff = od;
+            allowed = oa;
+        }
+    }
 
     if (diff <= allowed) {
+        if (onOther) {
+            // The signal moved to the other level: it becomes the reference and
+            // the level just left becomes the other one.
+            input->periodRefOther = input->periodRef;
+        }
         freqAcceptRef(input, period);
         return true;
     }
@@ -510,9 +552,38 @@ static bool freqAcceptPeriod(freqInputPort_t *input, uint32_t period, float freq
         }
     }
 
+    // Bootstrap for the second reference. A rejected period that keeps coming
+    // back at the same value, with samples landing on the reference in between,
+    // is the pickup's other level; a glitch does not recur like that. Adopt it
+    // as the other reference so the gate stops throwing a whole level away.
+    //
+    // Capped at FREQ_SLEW_LEVEL_MAX: a step of tens of percent that recurs is
+    // exactly what the graded hold above exists for (the 2026-11-23 glitch was
+    // four consecutive edges at +17 %), and must not be promoted after two
+    // edges. A pickup's own level separation is a few percent.
+    if (relStep <= FREQ_SLEW_LEVEL_MAX) {
+        const uint32_t cd = (period > input->periodCand) ? (period - input->periodCand)
+                                                        : (input->periodCand - period);
+        if (!input->periodCand ||
+            cd > (uint32_t)(input->periodCand * ratio) + FREQ_SLEW_TICKS_MIN) {
+            input->periodCand = period;
+            input->periodCandSeen = 1;
+        }
+        else if (++input->periodCandSeen >= FREQ_SLEW_CAND_SEEN) {
+            input->periodRefOther = input->periodRef;
+            input->periodCand = 0;
+            input->periodCandSeen = 0;
+            freqAcceptRef(input, period);
+            return true;
+        }
+    }
+
     // Out of range for longer than that means the speed really changed; resync
     // rather than hold a stale value.
     if (++input->slewStrikes >= strikesNeeded) {
+        input->periodRefOther = 0;
+        input->periodCand = 0;
+        input->periodCandSeen = 0;
         freqAcceptRef(input, period);
         return true;
     }
@@ -556,6 +627,27 @@ static FAST_CODE float freqFilterLevel(freqInputPort_t *input, float freq)
     // Band half-width around each level. With one level it is the physical
     // 1/f^2 step, so a pickup without the artefact keeps exactly the old
     // behaviour and latency; with a pair it follows the measured separation.
+    // Local edge rate. The rotor's rate is edges per unit time, which is the
+    // reciprocal of the mean period - not the mean of the per-edge frequencies.
+    // Averaging the period over a window of edges is a time average, so its DC
+    // output is the true mean period whatever the duty cycle of the pickup's two
+    // levels does. The dwell-weighted mean of two tracked levels is not a time
+    // average: any error in the dwell weights becomes a low-frequency speed
+    // error of (weight error x separation), and the separation is 5.2-5.7 % at
+    // 1250 rpm.
+    {
+        const float p = 1.0f / freq;          // period in seconds
+        if (input->edgeCount < FREQ_EDGE_K) {
+            input->edgeRing[input->edgeIdx] = p;
+            input->edgeSum += p;
+            input->edgeCount++;
+        } else {
+            input->edgeSum += p - input->edgeRing[input->edgeIdx];
+            input->edgeRing[input->edgeIdx] = p;
+        }
+        input->edgeIdx = (uint8_t)((input->edgeIdx + 1) % FREQ_EDGE_K);
+    }
+
     const bool pair = (input->levelValid == 0x03);
     float step = constrainf(FREQ_LEVEL_COEF / (freq * freq), FREQ_LEVEL_MIN, FREQ_LEVEL_MAX);
     if (pair) {
@@ -716,6 +808,13 @@ static FAST_CODE float freqFilterLevel(freqInputPort_t *input, float freq)
         }
     }
 
+    // The edge rate wins over the dwell-weighted mean. The level tracker above
+    // is left running only so its diagnostics stay comparable across variants;
+    // in a shipped build it would be deleted.
+    if (input->edgeCount >= FREQ_EDGE_K && input->edgeSum > 0.0f) {
+        target = (float)FREQ_EDGE_K / input->edgeSum;
+    }
+
     if (!input->levelOutValid) {
         input->levelOut = target;
         input->levelOutValid = true;
@@ -805,12 +904,16 @@ static FAST_CODE bool freqProcessPeriod(freqInputPort_t *input, uint32_t period,
             // The gate compares raw tick counts, so its reference has to be rescaled
             // with the timer; otherwise every re-range would look like a 100% glitch.
             input->periodRef <<= 1;
+            if (input->periodRefOther) input->periodRefOther <<= 1;
+            if (input->periodCand) input->periodCand <<= 1;
             rerange = true;
         }
         else if (input->period > FREQ_SHIFT_MAX && input->prescaler < FREQ_PRESCALER_MAX) {
             freqSetBaseClock(input, input->prescaler << 1);
             input->period >>= 1;
             input->periodRef >>= 1;
+            if (input->periodRefOther) input->periodRefOther >>= 1;
+            if (input->periodCand) input->periodCand >>= 1;
             rerange = true;
         }
     }

@@ -1838,23 +1838,51 @@ void set_ADJUSTMENT_GOV_YAW_FF(int value)
 #define GOV_OVERSPEED_MAX_ACCEL         8000.0f
 #define GOV_OVERSPEED_SLOW_TAU          0.050f
 
-// Backstop for the judgement reference below, so that a reading stuck high
-// cannot park the reference above the request indefinitely.
-#define GOV_OVERSPEED_REF_MAX_DELAY     2500
+// Two gates decide whether an overspeed is worth acting on at all.
+//
+// The ratio alone was not enough. On 2026-12-12 the ESC folded back and held the
+// rotor at 1630 rpm while the request was 1250: the reading was over the limit
+// for 3.5 s, the check cut the throttle, and nothing changed, because the
+// governor was not feeding that overspeed in the first place. The same shape
+// appears in any fast negative-pitch descent, where the airflow drives the rotor
+// while the governor sits at idle.
+//
+//  1. A reading still falling towards the target is a transition, not a fault.
+//     Measured: a healthy 2150->1250 downshift takes 1.7-2.0 s to reach 1.2x and
+//     falls at 400-600 rpm/s, two orders of magnitude past this gate, while a
+//     real run-away rises at 100-400 rpm/s.
+//  2. A reading the governor is not feeding cannot be a run-away: cutting does
+//     not slow such a rotor, it only costs the recovery. This gate guards the
+//     cut only - clamping lowers the output, which would satisfy it immediately.
+//
+// The soft tier no longer cuts. It clamps the output to the steady throttle for
+// the request, which is what actually removes an over-fed rotor's authority, and
+// it stays armed so the clamp is re-applied every loop until the reading is back
+// inside the limit (a one-shot clamp lets the integrator climb for a whole
+// second and produces a 1 Hz limit cycle - caught in the closed-loop sim).
+#define GOV_OVERSPEED_CONVERGE_RATE     0.002f
+#define GOV_OVERSPEED_FEEDING_MARGIN    1.2f
 
 static uint32_t govOverspeedSoftTime;
 static uint32_t govOverspeedHardTime;
-static float    govOverspeedRef;
-static uint32_t govOverspeedRefTime;
+static bool     govOverspeedHeld;   // power already cut; wait for the rotor
 static float    govOverspeedSlow;
+
+static void govOverspeedCut(void)
+{
+    gov.P = gov.D = gov.C = gov.F = 0;
+    gov.I = 0;
+    gov.pidSum = 0;
+    gov.throttleOutput = gov.throttleSlew = 0;
+    govOverspeedHeld = true;
+}
 
 static void govOverspeedCheck(void)
 {
     if (!ARMING_FLAG(ARMED) || gov.requestedHeadSpeed <= 0) {
         govOverspeedSoftTime = 0;
         govOverspeedHardTime = 0;
-        govOverspeedRef = 0;
-        govOverspeedRefTime = 0;
+        govOverspeedHeld = false;
         govOverspeedSlow = 0;
         return;
     }
@@ -1862,58 +1890,54 @@ static void govOverspeedCheck(void)
     const float headSpeed = getHeadSpeedf();
     const float requested = gov.requestedHeadSpeed;
 
-    // The reference the limit is compared against.
-    //
-    // The requested headspeed changes instantly when the pilot selects another
-    // idle-up, but the rotor does not: after a commanded reduction it is still
-    // turning at the old speed and needs 0.4-0.7 s to fall inside 1.2x of the new
-    // target (measured 2026-11-08 on this airframe: 1600->1150 709 ms,
-    // 2150->1700 424 ms, 1700->1150 647 ms). Judged against the new target that
-    // interval looks exactly like a runaway, and on every flight of 2026-11-08 it
-    // did: the throttle was cut to zero 250 ms after the down-shift, the
-    // headspeed fell to ~400 rpm and the recovery took 1-2 s.
-    //
-    // So the reference follows the request upwards immediately, but downwards
-    // only once the rotor has actually come down inside 1.2x of it. The
-    // protection stays armed the whole time - it is compared against the old,
-    // higher target, which is still a genuine overspeed - and any change of the
-    // request voids the running timer so that an over-limit accumulated at the
-    // old operating point cannot fire at the new one.
-    if (govOverspeedRef <= 0.0f || requested > govOverspeedRef * 1.01f) {
-        govOverspeedRef = requested;
-        govOverspeedRefTime = millis() ? millis() : 1;
+    if (headSpeed <= requested * GOV_OVERSPEED_TRIP_RATIO) {
         govOverspeedSoftTime = 0;
         govOverspeedHardTime = 0;
-    }
-    else if (headSpeed <= requested * GOV_OVERSPEED_TRIP_RATIO ||
-             (govOverspeedRefTime && cmp32(millis(), govOverspeedRefTime) > GOV_OVERSPEED_REF_MAX_DELAY)) {
-        govOverspeedRef = requested;
-        govOverspeedRefTime = millis() ? millis() : 1;
-    }
-
-    const float target = fmaxf(govOverspeedRef, requested);
-
-    if (headSpeed <= target * GOV_OVERSPEED_TRIP_RATIO) {
-        govOverspeedSoftTime = 0;
-        govOverspeedHardTime = 0;
+        govOverspeedHeld = false;
+        govOverspeedSlow = 0;
         return;
     }
 
-    // How fast the reading is moving, against a slow reference.
     if (govOverspeedSlow <= 0.0f)
         govOverspeedSlow = headSpeed;
     govOverspeedSlow += (headSpeed - govOverspeedSlow) * (pidGetDT() / GOV_OVERSPEED_SLOW_TAU);
     const float rate = (headSpeed - govOverspeedSlow) / GOV_OVERSPEED_SLOW_TAU;
 
-    const uint32_t now = millis() ? millis() : 1;
+    // Gate 1: the reading is still coming down towards the target.
+    if (rate < -GOV_OVERSPEED_CONVERGE_RATE * gov.fullHeadSpeed) {
+        govOverspeedSoftTime = 0;
+        govOverspeedHardTime = 0;
+        govOverspeedHeld = false;
+        return;
+    }
 
-    if (headSpeed > target * GOV_OVERSPEED_HARD_RATIO) {
-        // A reading climbing faster than the rotor physically can is the
-        // pickup, not the rotor. Restart this tier instead of trusting it - a
-        // genuine overspeed arrives at a few hundred rpm/s and never reaches
-        // the ceiling, so it keeps its timer running untouched.
+    // Latched cut: keep the power off until the reading is back inside the limit,
+    // otherwise the loop rebuilds the throttle and cuts again every 250 ms.
+    if (govOverspeedHeld) {
+        govOverspeedCut();
+        return;
+    }
+
+    const uint32_t now = millis() ? millis() : 1;
+    const float steady = govSteadyThrottle(requested);
+
+    // govSteadyThrottle() answers with a throttle fraction once the motor model
+    // has been learned, and with the headspeed itself (a number far above 1)
+    // when it has not. On the very first spin-up after boot there is no model,
+    // so the gates below must not silently disable the protection.
+    const bool haveModel = (steady <= 1.0f);
+
+    if (headSpeed > requested * GOV_OVERSPEED_HARD_RATIO) {
+        // A reading climbing faster than the rotor physically can is the pickup.
         if (rate > GOV_OVERSPEED_MAX_ACCEL) {
             govOverspeedHardTime = 0;
+            return;
+        }
+
+        // Gate 2: never cut a rotor the governor is not feeding.
+        if (haveModel && gov.throttleOutput <= steady * GOV_OVERSPEED_FEEDING_MARGIN) {
+            govOverspeedHardTime = 0;
+            govOverspeedSoftTime = 0;
             return;
         }
 
@@ -1924,26 +1948,34 @@ static void govOverspeedCheck(void)
 
         if (cmp32(now, govOverspeedHardTime) <= GOV_OVERSPEED_HARD_DELAY)
             return;
+
+        govOverspeedCut();
+        return;
+    }
+
+    govOverspeedHardTime = 0;
+
+    if (!govOverspeedSoftTime) {
+        govOverspeedSoftTime = now;
+        return;
+    }
+
+    if (cmp32(now, govOverspeedSoftTime) <= GOV_OVERSPEED_TRIP_DELAY)
+        return;
+
+    if (haveModel) {
+        const float pidCeiling = steady / gov.voltageCompGain;
+
+        if (gov.I + gov.P + gov.D + gov.F > pidCeiling)
+            gov.I = pidCeiling - (gov.P + gov.D + gov.F);
+
+        if (gov.throttleOutput > steady)
+            gov.throttleOutput = gov.throttleSlew = steady;
     }
     else {
-        // Back under the hard limit, so that tier is no longer running.
-        govOverspeedHardTime = 0;
-
-        if (!govOverspeedSoftTime) {
-            govOverspeedSoftTime = now;
-            return;
-        }
-
-        if (cmp32(now, govOverspeedSoftTime) <= GOV_OVERSPEED_TRIP_DELAY)
-            return;
+        // No motor model yet (the first spin-up after boot): cut instead.
+        govOverspeedCut();
     }
-
-    // Cut the power, and keep the loop from winding straight back up while the
-    // rotor is still over the limit.
-    gov.P = gov.D = gov.C = gov.F = 0;
-    gov.I = 0;
-    gov.pidSum = 0;
-    gov.throttleOutput = gov.throttleSlew = 0;
 }
 
 void governorUpdate(void)
